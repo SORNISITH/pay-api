@@ -256,10 +256,20 @@ var payWayPage = template.Must(template.New("payway").Parse(`<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Payment</title>
-<style>:root{color-scheme:light dark}body{font:1rem system-ui;display:grid;place-items:center;min-height:90vh}button{font:inherit;padding:.7em 1.4em}</style>
+<style>
+:root{color-scheme:light dark;--text:light-dark(#26101b,#f8e9ef);--bg:light-dark(#fff,#1b0c14)}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font:1.125rem/1.5 "Segoe UI Variable Text","Avenir Next","Noto Sans",Ubuntu,Cantarell,sans-serif}
+form{width:min(22rem,100% - 2.5rem)}
+h1{margin:0;font-size:2.25rem;line-height:1.1;letter-spacing:-.04em}
+p{margin:.75rem 0 1.75rem}
+button{width:100%;padding:.8125rem;border:0;border-radius:.5rem;background:light-dark(#5b1238,#ffb3cb);color:light-dark(#fff,#3a0a22);font:inherit;font-weight:600;cursor:pointer}
+:focus-visible{outline:2px solid;outline-offset:2px}
+</style>
 <form method="post" action="{{.Action}}">
 {{range $name, $value := .Fields}}<input type="hidden" name="{{$name}}" value="{{index $value 0}}">
-{{end}}<button>Continue to payment</button>
+{{end}}<h1>Opening PayWay</h1>
+<p>You pay on the page of PayWay. If it does not open, press the button.</p>
+<button>Continue to payment</button>
 </form>
 <script>document.forms[0].submit()</script>
 </html>
