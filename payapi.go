@@ -7,7 +7,7 @@
 //	r.GET("/api/report", auth.RequireAuth(), pay.Require("pro"), report)
 //
 // Routes: GET /api/pay/me  POST /api/pay/checkout /api/pay/portal /api/pay/webhook
-// Custom: Config{Provider: myProvider, OnChange: sendReceipt}
+// Custom: Config{Provider: payapi.PayPalFromEnv()} Config{Provider: payapi.PayWayFromEnv()} Config{Provider: myProvider, OnChange: sendReceipt}
 package payapi
 
 import (
@@ -40,7 +40,7 @@ const (
 
 // Product [Public]: something to sell.
 type Product struct {
-	Price        string   // "price_123", ID at the provider
+	Price        string   // "price_123", ID at the provider; PayWay and PayPal: "9.99 USD"; PayPal subscription: "P-123"
 	Subscription bool     // true: paid again every month or year
 	Title        string   // "Pro", on the page (default: name in Products)
 	PriceText    string   // "$9 / month", on the page; the real price comes from the provider
@@ -53,6 +53,7 @@ type Checkout struct {
 	Customer            string // ID from an earlier payment, or ""
 	Product             Product
 	ReturnURL           string
+	API                 string // "https://app.example.com/api/pay", on the host of ReturnURL
 }
 
 // Event [Public]: news about a payment from the provider.
@@ -73,6 +74,12 @@ type Provider interface {
 	Webhook(header http.Header, body []byte) (Event, error)
 }
 
+// providerPages [Private]: a provider of this module with its own routes.
+type providerPages interface {
+	mount(m *Module, group gin.IRouter) error
+	host(h *FrontendConfig)
+}
+
 // Payment [Public]: one saved payment or subscription.
 type Payment struct {
 	Ref       string    `json:"ref"`
@@ -88,7 +95,7 @@ type Config struct {
 	Router            gin.IRouter                                // required
 	Auth              authapi.Authenticator                      // required
 	DB                *sql.DB                                    // required
-	Provider          Provider                                   // required: payapi.StripeFromEnv()
+	Provider          Provider                                   // required: payapi.StripeFromEnv() | payapi.PayPalFromEnv() | payapi.PayWayFromEnv()
 	Products          map[string]Product                         // required: {"pro": {Price: "price_123", Subscription: true}}
 	ReturnURL         string                                     // required: "https://app.example.com/account"
 	Dialect           string                                     // "sqlite" (default) | "postgres" | "mysql"
@@ -176,6 +183,12 @@ func (m *Module) Init() error {
 	group.POST("/checkout", c.Auth.RequireAuth(), m.handleCheckout)
 	group.POST("/portal", c.Auth.RequireAuth(), m.handlePortal)
 	group.POST("/webhook", m.handleWebhook)
+	pages, hasPages := c.Provider.(providerPages)
+	if hasPages {
+		if err := pages.mount(m, group); err != nil {
+			return err
+		}
+	}
 	if c.DisableUI {
 		return nil
 	}
@@ -184,6 +197,9 @@ func (m *Module) Init() error {
 		plans = append(plans, payui.Plan{ID: id, Title: p.Title, Price: p.PriceText, Features: p.Features, Subscription: p.Subscription})
 	}
 	host := FrontendConfig{Prefix: c.Prefix + "/ui", API: basePath(c.Router) + c.Prefix, Plans: plans, ManySubscriptions: c.ManySubscriptions}
+	if hasPages {
+		pages.host(&host)
+	}
 	if auth, ok := c.Auth.(*authapi.Module); ok {
 		host.LoginURL = auth.Routes.LoginPage
 	}
@@ -278,13 +294,19 @@ func (m *Module) handleCheckout(c *gin.Context) {
 		m.fail(c, "read payments", err)
 		return
 	}
-	page, err := m.config.Provider.Checkout(ctx, Checkout{UserID: user.ID, Email: user.Email, Name: in.Product, Customer: customer, Product: product, ReturnURL: m.config.ReturnURL})
+	page, err := m.config.Provider.Checkout(ctx, Checkout{UserID: user.ID, Email: user.Email, Name: in.Product, Customer: customer, Product: product, ReturnURL: m.config.ReturnURL, API: m.address()})
 	if err != nil {
 		m.config.Logger.Error("pay-api: checkout", "error", err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "could not open the payment page"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"url": page})
+}
+
+// address [Private]: returns the full address of the API.
+func (m *Module) address() string {
+	u, _ := url.Parse(m.config.ReturnURL) // checked in Init
+	return u.Scheme + "://" + u.Host + basePath(m.config.Router) + m.config.Prefix
 }
 
 // handlePortal [Route]: POST /api/pay/portal
@@ -340,6 +362,21 @@ func (m *Module) handleWebhook(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// finishReturn [Private]: saves the payment when the webhook did not arrive, then opens ReturnURL.
+func (m *Module) finishReturn(c *gin.Context, event Event, err error) {
+	ctx := context.WithoutCancel(c.Request.Context())
+	if err == nil && event.Ref != "" {
+		var saved []Payment
+		if saved, err = m.query(ctx, "WHERE ref = ?", event.Ref); err == nil && len(saved) == 0 {
+			err = m.apply(ctx, event)
+		}
+	}
+	if err != nil {
+		m.config.Logger.Error("pay-api: return from the payment page", "error", err)
+	}
+	c.Redirect(http.StatusSeeOther, m.config.ReturnURL)
 }
 
 // apply [Private]: saves an event, old and unknown events change nothing.

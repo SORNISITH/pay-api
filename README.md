@@ -1,6 +1,6 @@
 # pay-api: Payments for a Gin app
 
-Sells products and subscriptions with a Stripe payment page. It saves who paid, and protects routes that need a payment. You can plug in another payment company.
+Sells products and subscriptions with a Stripe or PayPal payment page, or products with ABA PayWay (KHQR, cards, Google Pay). It saves who paid, and protects routes that need a payment. You can plug in another payment company.
 
 ## Configuration
 
@@ -40,7 +40,7 @@ location.href = (await r.json()).url;
 | `Router` | `gin.IRouter` | required |
 | `Auth` | `authapi.Authenticator` | required |
 | `DB` | `*sql.DB` | required |
-| `Provider` | `payapi.Provider` | required: `payapi.StripeFromEnv()` |
+| `Provider` | `payapi.Provider` | required: `payapi.StripeFromEnv()` `payapi.PayPalFromEnv()` or `payapi.PayWayFromEnv()` |
 | `Products` | `map[string]payapi.Product` | required |
 | `ReturnURL` | `string` | required, page after the payment |
 | `Dialect` | `string` | `"sqlite"`, `"postgres"`, `"mysql"` |
@@ -63,6 +63,54 @@ location.href = (await r.json()).url;
 stripe listen --forward-to 127.0.0.1:8080/api/pay/webhook # prints the whsec_ secret for local tests
 ```
 
+## PayPal
+
+```go
+payapi.Config{
+	Provider: payapi.PayPalFromEnv(), // PAYPAL_CLIENT_ID PAYPAL_SECRET PAYPAL_SANDBOX=true
+	Products: map[string]payapi.Product{
+		"book": {Price: "9.99 USD"},
+		"pro":  {Price: "P-5ML4271244454362WXNWU5NQ", Subscription: true, PriceText: "$9 a month"}, // plan ID
+	},
+}
+```
+
+- Test keys: https://developer.paypal.com/dashboard/applications/sandbox
+- Webhook address: `https://app.example.com/api/pay/webhook`.
+- Webhook events: `CHECKOUT.ORDER.APPROVED`, all `PAYMENT.CAPTURE.*`, all `BILLING.SUBSCRIPTION.*`.
+- Every webhook is checked by asking PayPal for the payment, so no webhook ID is needed.
+- The API must be on the same domain as `ReturnURL`.
+- No KHR.
+- To change the plan: cancel at PayPal, then buy the other one.
+- Cancel ends the access at once, also when the month is paid.
+- User ID and product name together: about 100 letters.
+
+```bash
+PAYPAL_CLIENT_ID=... PAYPAL_SECRET=... PAYPAL_SANDBOX=true go test -run PayPalSandbox -v . # checks your test keys
+```
+
+## ABA PayWay
+
+```go
+payapi.Config{
+	Provider: payapi.PayWayFromEnv(), // PAYWAY_MERCHANT_ID PAYWAY_API_KEY PAYWAY_SANDBOX=true
+	Products: map[string]payapi.Product{"book": {Price: "9.99 USD"}, "course": {Price: "40000 KHR"}},
+}
+```
+
+- Test keys: https://sandbox.payway.com.kh/register-sandbox/
+- One-time payments only: `Subscription: true` is refused by `Init`.
+- PayWay must allow the domain of `ReturnURL`. The API must be on the same domain.
+- Payment methods are the ones ABA turned on for your account.
+- Every payment is checked with PayWay: state, amount and currency.
+- A payment page works for 60 minutes.
+- PayWay sends no news about refunds: after a full refund run `UPDATE nz_payments SET status = 'ended' WHERE ref = '...'`, `ref` is the transaction ID.
+- No customer page: `/api/pay/portal` does not work.
+
+```bash
+PAYWAY_MERCHANT_ID=... PAYWAY_API_KEY=... PAYWAY_SANDBOX=true go test -run Sandbox -v . # checks your test keys
+```
+
 ## Custom
 
 ```go
@@ -79,6 +127,8 @@ payapi.Config{Provider: MyProvider{}}
 
 - `payapi.New(config Config) *Module`
 - `payapi.StripeFromEnv() Stripe`
+- `payapi.PayWayFromEnv() PayWay`
+- `payapi.PayPalFromEnv() PayPal`
 - `(m *Module) Init() error`
 - `(m *Module) Require(product string) gin.HandlerFunc`
 - `(m *Module) HasPaid(ctx, userID, product string) (bool, error)`
@@ -95,6 +145,8 @@ payapi.Config{Provider: MyProvider{}}
 | `POST` | `/api/pay/checkout` `{"product":"pro"}` | `{"url":"..."}`; `409` already has a subscription |
 | `POST` | `/api/pay/portal` | `{"url":"..."}` to change the card or plan, or cancel |
 | `POST` | `/api/pay/webhook` | for the provider only, signature checked |
+| `GET` | `/api/pay/paypal/return` | only with PayPal: takes the money, then opens `ReturnURL` |
+| `GET` | `/api/pay/payway` `/api/pay/payway/return` | only with PayWay: opens the payment page, comes back from it |
 | `GET` | `/api/pay/ui` | page from `pay-ui` |
 
 ## Payment status

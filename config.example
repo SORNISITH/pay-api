@@ -1,2 +1,12 @@
 STRIPE_KEY=
 STRIPE_WEBHOOK_SECRET=
+
+# ABA PayWay instead of Stripe
+PAYWAY_MERCHANT_ID=
+PAYWAY_API_KEY=
+PAYWAY_SANDBOX=true
+
+# PayPal instead of Stripe. Test keys: https://developer.paypal.com/dashboard/applications/sandbox
+PAYPAL_CLIENT_ID=
+PAYPAL_SECRET=
+PAYPAL_SANDBOX=true
