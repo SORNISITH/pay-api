@@ -96,7 +96,7 @@ type Config struct {
 	Auth              authapi.Authenticator                      // required
 	DB                *sql.DB                                    // required
 	Provider          Provider                                   // required: payapi.StripeFromEnv() | payapi.PayPalFromEnv() | payapi.PayWayFromEnv()
-	Products          map[string]Product                         // required: {"pro": {Price: "price_123", Subscription: true}}
+	Products          map[string]Product                         // {"pro": {Price: "price_123", Subscription: true}}, required without DisableUI
 	ReturnURL         string                                     // required: "https://app.example.com/account"
 	Dialect           string                                     // "sqlite" (default) | "postgres" | "mysql"
 	Table             string                                     // "nz_payments" (default)
@@ -145,7 +145,7 @@ func (m *Module) Init() error {
 	if c.Router == nil || c.Auth == nil || c.DB == nil || c.Provider == nil {
 		return errors.New("pay-api: Router, Auth, DB and Provider are required")
 	}
-	if len(c.Products) == 0 {
+	if len(c.Products) == 0 && !c.DisableUI {
 		return errors.New("pay-api: Products is required")
 	}
 	for name, product := range c.Products {

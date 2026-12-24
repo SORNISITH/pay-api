@@ -41,7 +41,7 @@ location.href = (await r.json()).url;
 | `Auth` | `authapi.Authenticator` | required |
 | `DB` | `*sql.DB` | required |
 | `Provider` | `payapi.Provider` | required: `payapi.StripeFromEnv()` `payapi.PayPalFromEnv()` or `payapi.PayWayFromEnv()` |
-| `Products` | `map[string]payapi.Product` | required |
+| `Products` | `map[string]payapi.Product` | required without `DisableUI` |
 | `ReturnURL` | `string` | required, page after the payment |
 | `Dialect` | `string` | `"sqlite"`, `"postgres"`, `"mysql"` |
 | `Table` | `string` | `"nz_payments"` |
