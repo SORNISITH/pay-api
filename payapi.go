@@ -46,6 +46,7 @@ type Product struct {
 // Checkout [Public]: data for a payment page.
 type Checkout struct {
 	UserID, Email, Name string
+	Customer            string // ID from an earlier payment, or ""
 	Product             Product
 	ReturnURL           string
 }
@@ -238,7 +239,12 @@ func (m *Module) handleCheckout(c *gin.Context) {
 			return
 		}
 	}
-	page, err := m.config.Provider.Checkout(ctx, Checkout{UserID: user.ID, Email: user.Email, Name: in.Product, Product: product, ReturnURL: m.config.ReturnURL})
+	customer, err := m.customer(ctx, user.ID)
+	if err != nil {
+		m.fail(c, "read payments", err)
+		return
+	}
+	page, err := m.config.Provider.Checkout(ctx, Checkout{UserID: user.ID, Email: user.Email, Name: in.Product, Customer: customer, Product: product, ReturnURL: m.config.ReturnURL})
 	if err != nil {
 		m.config.Logger.Error("pay-api: checkout", "error", err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "could not open the payment page"})
@@ -254,22 +260,31 @@ func (m *Module) handlePortal(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"authenticated": false})
 		return
 	}
-	payments, err := m.query(c.Request.Context(), "WHERE user_id = ? AND customer <> '' ORDER BY CASE WHEN status = 'ended' THEN 1 ELSE 0 END, updated_at DESC", user.ID)
+	customer, err := m.customer(c.Request.Context(), user.ID)
 	if err != nil {
 		m.fail(c, "read payments", err)
 		return
 	}
-	if len(payments) == 0 {
+	if customer == "" {
 		c.JSON(http.StatusNotFound, gin.H{"error": "no payments yet"})
 		return
 	}
-	page, err := m.config.Provider.Portal(c.Request.Context(), payments[0].Customer, m.config.ReturnURL)
+	page, err := m.config.Provider.Portal(c.Request.Context(), customer, m.config.ReturnURL)
 	if err != nil {
 		m.config.Logger.Error("pay-api: portal", "error", err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "could not open the customer page"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"url": page})
+}
+
+// customer [Private]: returns the customer ID of a user, "" before the first payment.
+func (m *Module) customer(ctx context.Context, userID string) (string, error) {
+	payments, err := m.query(ctx, "WHERE user_id = ? AND customer <> '' ORDER BY CASE WHEN status = 'ended' THEN 1 ELSE 0 END, updated_at DESC", userID)
+	if err != nil || len(payments) == 0 {
+		return "", err
+	}
+	return payments[0].Customer, nil
 }
 
 // handleWebhook [Route]: POST /api/pay/webhook

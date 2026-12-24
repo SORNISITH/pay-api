@@ -96,3 +96,5 @@ payapi.Config{Provider: MyProvider{}}
 - A payment counts when the webhook arrives, a few seconds after the customer paid.
 - A refund of a subscription does not cancel it: cancel it in Stripe too.
 - Disputes (chargebacks) are not handled.
+- Two open payment pages can both be paid: cancel the second one in Stripe.
+- Deleting a user does not cancel their subscription in Stripe.

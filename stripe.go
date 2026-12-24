@@ -50,14 +50,16 @@ func (s Stripe) Checkout(ctx context.Context, checkout Checkout) (string, error)
 		"success_url":             {checkout.ReturnURL},
 		"cancel_url":              {checkout.ReturnURL},
 	}
-	if checkout.Email != "" {
+	if checkout.Customer != "" {
+		form.Set("customer", checkout.Customer)
+	} else if checkout.Email != "" {
 		form.Set("customer_email", checkout.Email)
 	}
 	if checkout.Product.Subscription {
 		form.Set("mode", "subscription")
 		form.Set("subscription_data[metadata][user_id]", checkout.UserID)
 		form.Set("subscription_data[metadata][product]", checkout.Name)
-	} else {
+	} else if checkout.Customer == "" {
 		form.Set("customer_creation", "always")
 	}
 	return s.page(ctx, "/v1/checkout/sessions", form)

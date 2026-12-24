@@ -151,6 +151,9 @@ func TestSubscription(t *testing.T) {
 	if w := a.do("POST", "/api/pay/checkout", "ann", `{"product":"pro"}`); w.Code != 200 {
 		t.Fatalf("buy again = %d", w.Code)
 	}
+	if a.sent.Get("customer") != "cus_1" || a.sent.Has("customer_email") {
+		t.Fatalf("a second customer is created: %v", a.sent)
+	}
 }
 
 func TestEndBeforeStart(t *testing.T) {
