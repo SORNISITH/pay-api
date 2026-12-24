@@ -1,0 +1,392 @@
+// Package payapi:
+//
+//	pay := payapi.New(payapi.Config{Router: r, Auth: auth, DB: db.DB, Dialect: string(db.Dialect),
+//		Provider: payapi.StripeFromEnv(), ReturnURL: "https://app.example.com/account",
+//		Products: map[string]payapi.Product{"pro": {Price: "price_123", Subscription: true}}})
+//	err := pay.Init()
+//	r.GET("/api/report", auth.RequireAuth(), pay.Require("pro"), report)
+//
+// Routes: GET /api/pay/me  POST /api/pay/checkout /api/pay/portal /api/pay/webhook
+// Custom: Config{Provider: myProvider, OnChange: sendReceipt}
+package payapi
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	authapi "github.com/SORNISITH/auth-api"
+	"github.com/gin-gonic/gin"
+)
+
+// Status [Public]: state of a payment.
+type Status string
+
+const (
+	Active Status = "active" // paid
+	Paused Status = "paused" // the card failed, can become active again
+	Ended  Status = "ended"  // cancelled or paid back, never active again
+)
+
+// Product [Public]: something to sell.
+type Product struct {
+	Price        string // "price_123", ID at the provider
+	Subscription bool   // true: paid again every month or year
+}
+
+// Checkout [Public]: data for a payment page.
+type Checkout struct {
+	UserID, Email, Name string
+	Product             Product
+	ReturnURL           string
+}
+
+// Event [Public]: news about a payment from the provider.
+type Event struct {
+	Ref      string // ID of the payment or subscription
+	UserID   string
+	Product  string
+	Customer string
+	Status   Status // "" is ignored
+	At       int64  // Unix seconds
+}
+
+// Provider [Interface]: payment company.
+type Provider interface {
+	Checkout(ctx context.Context, checkout Checkout) (pageURL string, err error)
+	Portal(ctx context.Context, customer, returnURL string) (pageURL string, err error)
+	Webhook(header http.Header, body []byte) (Event, error)
+}
+
+// Payment [Public]: one saved payment or subscription.
+type Payment struct {
+	Ref       string    `json:"ref"`
+	UserID    string    `json:"-"`
+	Product   string    `json:"product"`
+	Customer  string    `json:"-"`
+	Status    Status    `json:"status"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Config [Public]: settings and dependencies.
+type Config struct {
+	Router    gin.IRouter                                // required
+	Auth      authapi.Authenticator                      // required
+	DB        *sql.DB                                    // required
+	Provider  Provider                                   // required: payapi.StripeFromEnv()
+	Products  map[string]Product                         // required: {"pro": {Price: "price_123", Subscription: true}}
+	ReturnURL string                                     // required: "https://app.example.com/account"
+	Dialect   string                                     // "sqlite" (default) | "postgres" | "mysql"
+	Table     string                                     // "nz_payments" (default)
+	Prefix    string                                     // "/api/pay" (default)
+	OnChange  func(ctx context.Context, p Payment) error // send a receipt; can run twice, an error runs it again
+	Logger    *slog.Logger                               // slog.Default() (default)
+}
+
+// Module [Public]: takes payments.
+type Module struct{ config Config }
+
+var tableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,50}$`)
+
+// New [Public]: creates the module.
+func New(config Config) *Module {
+	if config.Dialect == "" {
+		config.Dialect = "sqlite"
+	}
+	if config.Table == "" {
+		config.Table = "nz_payments"
+	}
+	if config.Prefix == "" {
+		config.Prefix = "/api/pay"
+	}
+	if config.Logger == nil {
+		config.Logger = slog.Default()
+	}
+	return &Module{config: config}
+}
+
+// Init [Public]: checks the settings, creates the table and mounts the routes.
+func (m *Module) Init() error {
+	c := m.config
+	if c.Router == nil || c.Auth == nil || c.DB == nil || c.Provider == nil {
+		return errors.New("pay-api: Router, Auth, DB and Provider are required")
+	}
+	if len(c.Products) == 0 {
+		return errors.New("pay-api: Products is required")
+	}
+	for name, product := range c.Products {
+		if name == "" || len(name) > 100 || product.Price == "" {
+			return fmt.Errorf("pay-api: product %q needs a name and a Price", name)
+		}
+	}
+	if u, err := url.Parse(c.ReturnURL); err != nil || u.Host == "" {
+		return errors.New("pay-api: ReturnURL must be a full address")
+	}
+	if check, ok := c.Provider.(interface{ Check() error }); ok {
+		if err := check.Check(); err != nil {
+			return err
+		}
+	}
+	if !tableName.MatchString(c.Table) {
+		return fmt.Errorf("pay-api: wrong Table %q", c.Table)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	index := ""
+	if c.Dialect == "mysql" {
+		index = ", INDEX {t}_user (user_id)"
+	}
+	if _, err := m.exec(ctx, "CREATE TABLE IF NOT EXISTS {t} (ref VARCHAR(191) PRIMARY KEY, user_id VARCHAR(191) NOT NULL, product VARCHAR(100) NOT NULL, customer VARCHAR(191) NOT NULL, status VARCHAR(20) NOT NULL, updated_at BIGINT NOT NULL"+index+")"); err != nil {
+		return fmt.Errorf("pay-api: create table: %w", err)
+	}
+	if c.Dialect != "mysql" {
+		if _, err := m.exec(ctx, "CREATE INDEX IF NOT EXISTS {t}_user ON {t} (user_id)"); err != nil {
+			return fmt.Errorf("pay-api: create index: %w", err)
+		}
+	}
+	group := c.Router.Group(c.Prefix)
+	group.GET("/me", c.Auth.RequireAuth(), m.handleMe)
+	group.POST("/checkout", c.Auth.RequireAuth(), m.handleCheckout)
+	group.POST("/portal", c.Auth.RequireAuth(), m.handlePortal)
+	group.POST("/webhook", m.handleWebhook)
+	return nil
+}
+
+// Payments [Public]: returns the payments of a user, newest first.
+func (m *Module) Payments(ctx context.Context, userID string) ([]Payment, error) {
+	return m.query(ctx, "WHERE user_id = ? ORDER BY updated_at DESC, ref", userID)
+}
+
+// HasPaid [Public]: reports whether a user has an active payment for a product.
+func (m *Module) HasPaid(ctx context.Context, userID, product string) (bool, error) {
+	payments, err := m.query(ctx, "WHERE user_id = ? AND product = ? AND status = 'active'", userID, product)
+	return len(payments) > 0, err
+}
+
+// Require [Public]: lets only users who paid for a product pass, others get 402.
+func (m *Module) Require(product string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		user, ok := m.config.Auth.CurrentUser(c)
+		if !ok {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"authenticated": false})
+			return
+		}
+		paid, err := m.HasPaid(c.Request.Context(), user.ID, product)
+		if err != nil {
+			m.fail(c, "read payments", err)
+			return
+		}
+		if !paid {
+			c.AbortWithStatusJSON(http.StatusPaymentRequired, gin.H{"error": "payment required", "product": product})
+		}
+	}
+}
+
+// handleMe [Route]: GET /api/pay/me
+func (m *Module) handleMe(c *gin.Context) {
+	user, ok := m.config.Auth.CurrentUser(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"authenticated": false})
+		return
+	}
+	payments, err := m.Payments(c.Request.Context(), user.ID)
+	if err != nil {
+		m.fail(c, "read payments", err)
+		return
+	}
+	c.JSON(http.StatusOK, payments)
+}
+
+// handleCheckout [Route]: POST /api/pay/checkout
+func (m *Module) handleCheckout(c *gin.Context) {
+	user, ok := m.config.Auth.CurrentUser(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"authenticated": false})
+		return
+	}
+	var in struct {
+		Product string `json:"product"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON body"})
+		return
+	}
+	product, ok := m.config.Products[in.Product]
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown product"})
+		return
+	}
+	ctx := c.Request.Context()
+	if product.Subscription {
+		// A paused subscription still exists, a second one would cost twice.
+		open, err := m.query(ctx, "WHERE user_id = ? AND product = ? AND status <> 'ended'", user.ID, in.Product)
+		if err != nil {
+			m.fail(c, "read payments", err)
+			return
+		}
+		if len(open) > 0 {
+			c.JSON(http.StatusConflict, gin.H{"error": "you already have this subscription, use the portal to change it"})
+			return
+		}
+	}
+	page, err := m.config.Provider.Checkout(ctx, Checkout{UserID: user.ID, Email: user.Email, Name: in.Product, Product: product, ReturnURL: m.config.ReturnURL})
+	if err != nil {
+		m.config.Logger.Error("pay-api: checkout", "error", err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "could not open the payment page"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"url": page})
+}
+
+// handlePortal [Route]: POST /api/pay/portal
+func (m *Module) handlePortal(c *gin.Context) {
+	user, ok := m.config.Auth.CurrentUser(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"authenticated": false})
+		return
+	}
+	payments, err := m.query(c.Request.Context(), "WHERE user_id = ? AND customer <> '' ORDER BY CASE WHEN status = 'ended' THEN 1 ELSE 0 END, updated_at DESC", user.ID)
+	if err != nil {
+		m.fail(c, "read payments", err)
+		return
+	}
+	if len(payments) == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "no payments yet"})
+		return
+	}
+	page, err := m.config.Provider.Portal(c.Request.Context(), payments[0].Customer, m.config.ReturnURL)
+	if err != nil {
+		m.config.Logger.Error("pay-api: portal", "error", err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "could not open the customer page"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"url": page})
+}
+
+// handleWebhook [Route]: POST /api/pay/webhook
+func (m *Module) handleWebhook(c *gin.Context) {
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "could not read the body"})
+		return
+	}
+	event, err := m.config.Provider.Webhook(c.Request.Header, body)
+	if err != nil {
+		m.config.Logger.Warn("pay-api: webhook refused", "error", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "webhook refused"})
+		return
+	}
+	// An error makes the provider send the event again.
+	if err := m.apply(c.Request.Context(), event); err != nil {
+		m.fail(c, "save payment", err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+// apply [Private]: saves an event, old and unknown events change nothing.
+func (m *Module) apply(ctx context.Context, event Event) error {
+	if event.Status == "" || event.Ref == "" {
+		return nil
+	}
+	saved, err := m.query(ctx, "WHERE ref = ?", event.Ref)
+	if err != nil {
+		return err
+	}
+	payment := Payment{Ref: event.Ref, UserID: event.UserID, Product: event.Product, Customer: event.Customer, Status: event.Status, UpdatedAt: time.Unix(event.At, 0).UTC()}
+	if len(saved) == 0 {
+		if event.UserID == "" || event.Product == "" {
+			return nil // not sold by this module
+		}
+		if _, err := m.exec(ctx, "INSERT INTO {t} (ref, user_id, product, customer, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+			payment.Ref, payment.UserID, payment.Product, payment.Customer, string(payment.Status), event.At); err != nil {
+			return err
+		}
+		return m.changed(ctx, payment)
+	}
+	old := saved[0]
+	// Events can come in the wrong order: ended stays ended, older news is ignored.
+	if event.Status != Ended && (old.Status == Ended || event.At < old.UpdatedAt.Unix()) {
+		return nil
+	}
+	payment.UserID, payment.Product = old.UserID, old.Product
+	if payment.Customer == "" {
+		payment.Customer = old.Customer
+	}
+	if payment != old {
+		// Fails when another event changed the row, then the provider sends this one again.
+		changed, err := m.exec(ctx, "UPDATE {t} SET status = ?, customer = ?, updated_at = ? WHERE ref = ? AND status = ? AND updated_at = ?",
+			string(payment.Status), payment.Customer, event.At, payment.Ref, string(old.Status), old.UpdatedAt.Unix())
+		if err != nil {
+			return err
+		}
+		if changed == 0 {
+			return errors.New("the payment changed at the same time")
+		}
+	}
+	return m.changed(ctx, payment)
+}
+
+// changed [Private]: calls OnChange.
+func (m *Module) changed(ctx context.Context, payment Payment) error {
+	if m.config.OnChange == nil {
+		return nil
+	}
+	return m.config.OnChange(ctx, payment)
+}
+
+// fail [Private]: logs the error and answers 500.
+func (m *Module) fail(c *gin.Context, action string, err error) {
+	m.config.Logger.Error("pay-api: "+action, "error", err)
+	c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "could not " + action})
+}
+
+// query [Private]: reads payments.
+func (m *Module) query(ctx context.Context, where string, args ...any) ([]Payment, error) {
+	rows, err := m.config.DB.QueryContext(ctx, m.sql("SELECT ref, user_id, product, customer, status, updated_at FROM {t} "+where), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	payments := []Payment{}
+	for rows.Next() {
+		var p Payment
+		var updated int64
+		if err := rows.Scan(&p.Ref, &p.UserID, &p.Product, &p.Customer, &p.Status, &updated); err != nil {
+			return nil, err
+		}
+		p.UpdatedAt = time.Unix(updated, 0).UTC()
+		payments = append(payments, p)
+	}
+	return payments, rows.Err()
+}
+
+// exec [Private]: runs a statement and returns the number of changed rows.
+func (m *Module) exec(ctx context.Context, query string, args ...any) (int64, error) {
+	result, err := m.config.DB.ExecContext(ctx, m.sql(query), args...)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+// sql [Private]: sets the table name and the placeholders of the database.
+func (m *Module) sql(query string) string {
+	query = strings.ReplaceAll(query, "{t}", m.config.Table)
+	if m.config.Dialect != "postgres" {
+		return query
+	}
+	for n := 1; strings.Contains(query, "?"); n++ {
+		query = strings.Replace(query, "?", "$"+strconv.Itoa(n), 1)
+	}
+	return query
+}
