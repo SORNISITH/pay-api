@@ -25,6 +25,7 @@ import (
 	"time"
 
 	authapi "github.com/SORNISITH/auth-api"
+	payui "github.com/SORNISITH/pay-ui"
 	"github.com/gin-gonic/gin"
 )
 
@@ -39,8 +40,11 @@ const (
 
 // Product [Public]: something to sell.
 type Product struct {
-	Price        string // "price_123", ID at the provider
-	Subscription bool   // true: paid again every month or year
+	Price        string   // "price_123", ID at the provider
+	Subscription bool     // true: paid again every month or year
+	Title        string   // "Pro", on the page (default: name in Products)
+	PriceText    string   // "$9 / month", on the page; the real price comes from the provider
+	Features     []string // []string{"10 projects", "Email help"}, on the page
 }
 
 // Checkout [Public]: data for a payment page.
@@ -59,6 +63,7 @@ type Event struct {
 	Customer string
 	Status   Status // "" is ignored
 	At       int64  // Unix seconds
+	Price    string // "price_123" of a subscription now, "" when not known; it changes when the user changes the plan
 }
 
 // Provider [Interface]: payment company.
@@ -80,17 +85,28 @@ type Payment struct {
 
 // Config [Public]: settings and dependencies.
 type Config struct {
-	Router    gin.IRouter                                // required
-	Auth      authapi.Authenticator                      // required
-	DB        *sql.DB                                    // required
-	Provider  Provider                                   // required: payapi.StripeFromEnv()
-	Products  map[string]Product                         // required: {"pro": {Price: "price_123", Subscription: true}}
-	ReturnURL string                                     // required: "https://app.example.com/account"
-	Dialect   string                                     // "sqlite" (default) | "postgres" | "mysql"
-	Table     string                                     // "nz_payments" (default)
-	Prefix    string                                     // "/api/pay" (default)
-	OnChange  func(ctx context.Context, p Payment) error // send a receipt; can run twice, an error runs it again
-	Logger    *slog.Logger                               // slog.Default() (default)
+	Router            gin.IRouter                                // required
+	Auth              authapi.Authenticator                      // required
+	DB                *sql.DB                                    // required
+	Provider          Provider                                   // required: payapi.StripeFromEnv()
+	Products          map[string]Product                         // required: {"pro": {Price: "price_123", Subscription: true}}
+	ReturnURL         string                                     // required: "https://app.example.com/account"
+	Dialect           string                                     // "sqlite" (default) | "postgres" | "mysql"
+	Table             string                                     // "nz_payments" (default)
+	Prefix            string                                     // "/api/pay" (default)
+	OnChange          func(ctx context.Context, p Payment) error // send a receipt; can run twice, an error runs it again
+	Logger            *slog.Logger                               // slog.Default() (default)
+	UI                Frontend                                   // payui.New(payui.Config{Prefix: "/billing"}) (default pay-ui on {Prefix}/ui)
+	DisableUI         bool                                       // true -> no page
+	ManySubscriptions bool                                       // true -> a user can pay for different subscriptions at the same time
+}
+
+// FrontendConfig [Public]: settings passed to a Frontend.
+type FrontendConfig = payui.Host
+
+// Frontend [Interface]: mounts the page.
+type Frontend interface {
+	Mount(router gin.IRouter, config FrontendConfig) error
 }
 
 // Module [Public]: takes payments.
@@ -109,6 +125,7 @@ func New(config Config) *Module {
 	if config.Prefix == "" {
 		config.Prefix = "/api/pay"
 	}
+	config.Prefix = strings.TrimRight(config.Prefix, "/")
 	if config.Logger == nil {
 		config.Logger = slog.Default()
 	}
@@ -159,7 +176,22 @@ func (m *Module) Init() error {
 	group.POST("/checkout", c.Auth.RequireAuth(), m.handleCheckout)
 	group.POST("/portal", c.Auth.RequireAuth(), m.handlePortal)
 	group.POST("/webhook", m.handleWebhook)
-	return nil
+	if c.DisableUI {
+		return nil
+	}
+	plans := make([]payui.Plan, 0, len(c.Products))
+	for id, p := range c.Products {
+		plans = append(plans, payui.Plan{ID: id, Title: p.Title, Price: p.PriceText, Features: p.Features, Subscription: p.Subscription})
+	}
+	host := FrontendConfig{Prefix: c.Prefix + "/ui", API: basePath(c.Router) + c.Prefix, Plans: plans, ManySubscriptions: c.ManySubscriptions}
+	if auth, ok := c.Auth.(*authapi.Module); ok {
+		host.LoginURL = auth.Routes.LoginPage
+	}
+	ui := c.UI
+	if ui == nil {
+		ui = payui.New(payui.Config{})
+	}
+	return ui.Mount(c.Router, host)
 }
 
 // Payments [Public]: returns the payments of a user, newest first.
@@ -229,14 +261,16 @@ func (m *Module) handleCheckout(c *gin.Context) {
 	ctx := c.Request.Context()
 	if product.Subscription {
 		// A paused subscription still exists, a second one would cost twice.
-		open, err := m.query(ctx, "WHERE user_id = ? AND product = ? AND status <> 'ended'", user.ID, in.Product)
+		payments, err := m.query(ctx, "WHERE user_id = ? AND status <> 'ended'", user.ID)
 		if err != nil {
 			m.fail(c, "read payments", err)
 			return
 		}
-		if len(open) > 0 {
-			c.JSON(http.StatusConflict, gin.H{"error": "you already have this subscription, use the portal to change it"})
-			return
+		for _, p := range payments {
+			if p.Product == in.Product || !m.config.ManySubscriptions && m.config.Products[p.Product].Subscription {
+				c.JSON(http.StatusConflict, gin.H{"error": "you already have a subscription, use the portal to change it"})
+				return
+			}
 		}
 	}
 	customer, err := m.customer(ctx, user.ID)
@@ -319,6 +353,7 @@ func (m *Module) apply(ctx context.Context, event Event) error {
 	}
 	payment := Payment{Ref: event.Ref, UserID: event.UserID, Product: event.Product, Customer: event.Customer, Status: event.Status, UpdatedAt: time.Unix(event.At, 0).UTC()}
 	if len(saved) == 0 {
+		payment.Product = m.productOf(event.Price, payment.Product)
 		if event.UserID == "" || event.Product == "" {
 			return nil // not sold by this module
 		}
@@ -333,14 +368,14 @@ func (m *Module) apply(ctx context.Context, event Event) error {
 	if event.Status != Ended && (old.Status == Ended || event.At < old.UpdatedAt.Unix()) {
 		return nil
 	}
-	payment.UserID, payment.Product = old.UserID, old.Product
+	payment.UserID, payment.Product = old.UserID, m.productOf(event.Price, old.Product)
 	if payment.Customer == "" {
 		payment.Customer = old.Customer
 	}
 	if payment != old {
 		// Fails when another event changed the row, then the provider sends this one again.
-		changed, err := m.exec(ctx, "UPDATE {t} SET status = ?, customer = ?, updated_at = ? WHERE ref = ? AND status = ? AND updated_at = ?",
-			string(payment.Status), payment.Customer, event.At, payment.Ref, string(old.Status), old.UpdatedAt.Unix())
+		changed, err := m.exec(ctx, "UPDATE {t} SET product = ?, status = ?, customer = ?, updated_at = ? WHERE ref = ? AND status = ? AND updated_at = ?",
+			payment.Product, string(payment.Status), payment.Customer, event.At, payment.Ref, string(old.Status), old.UpdatedAt.Unix())
 		if err != nil {
 			return err
 		}
@@ -349,6 +384,19 @@ func (m *Module) apply(ctx context.Context, event Event) error {
 		}
 	}
 	return m.changed(ctx, payment)
+}
+
+// productOf [Private]: returns the subscription with this price, or the current one when no other matches.
+func (m *Module) productOf(price, current string) string {
+	if price == "" || m.config.Products[current].Price == price {
+		return current
+	}
+	for name, product := range m.config.Products {
+		if product.Subscription && product.Price == price {
+			return name
+		}
+	}
+	return current
 }
 
 // changed [Private]: calls OnChange.
@@ -404,4 +452,12 @@ func (m *Module) sql(query string) string {
 		query = strings.Replace(query, "?", "$"+strconv.Itoa(n), 1)
 	}
 	return query
+}
+
+// basePath [Private]: returns the address of a router group, "" for the main router.
+func basePath(router gin.IRouter) string {
+	if group, ok := router.(interface{ BasePath() string }); ok {
+		return strings.TrimRight(group.BasePath(), "/")
+	}
+	return ""
 }

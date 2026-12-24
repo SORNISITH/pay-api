@@ -3,7 +3,8 @@ module github.com/SORNISITH/pay-api
 go 1.27.5
 
 require (
-	github.com/SORNISITH/auth-api v0.1.3
+	github.com/SORNISITH/auth-api v0.2.0
+	github.com/SORNISITH/pay-ui v0.1.0
 	github.com/gin-gonic/gin v1.12.0
 	modernc.org/sqlite v1.64.0
 )
@@ -63,3 +64,5 @@ require (
 replace github.com/SORNISITH/auth-api => ../auth-api
 
 replace github.com/SORNISITH/auth-ui => ../auth-ui
+
+replace github.com/SORNISITH/pay-ui => ../pay-ui

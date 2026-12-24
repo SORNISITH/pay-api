@@ -64,13 +64,13 @@ func newApp(t *testing.T) *app {
 	m := New(Config{
 		Router: a.router, Auth: headerAuth{}, DB: db, ReturnURL: "https://app.example.com/account",
 		Provider: Stripe{Key: "sk_test_x", WebhookSecret: "whsec_x", API: stripe.URL},
-		Products: map[string]Product{"pro": {Price: "price_1", Subscription: true}, "book": {Price: "price_2"}},
+		Products: map[string]Product{"pro": {Price: "price_1", Subscription: true}, "book": {Price: "price_2"}, "team": {Price: "price_3", Subscription: true}},
 		OnChange: func(_ context.Context, p Payment) error { return a.onChange(p) },
 	})
 	if err := m.Init(); err != nil {
 		t.Fatal(err)
 	}
-	for _, product := range []string{"pro", "book"} {
+	for _, product := range []string{"pro", "book", "team"} {
 		a.router.GET("/"+product, m.Require(product), func(c *gin.Context) { c.Status(200) })
 	}
 	return a
@@ -156,6 +156,27 @@ func TestSubscription(t *testing.T) {
 	}
 }
 
+func TestChangePlan(t *testing.T) {
+	a := newApp(t)
+	a.event("checkout.session.completed", 100, proPaid)
+	if w := a.do("POST", "/api/pay/checkout", "ann", `{"product":"team"}`); w.Code != 409 {
+		t.Fatalf("a second plan = %d", w.Code)
+	}
+	if w := a.do("POST", "/api/pay/checkout", "ann", `{"product":"book"}`); w.Code != 200 {
+		t.Fatalf("one-time product = %d", w.Code)
+	}
+	price := func(id string) string {
+		return strings.TrimSuffix(sub("active"), "}") + `,"items":{"data":[{"price":{"id":"` + id + `"}}]}}`
+	}
+	a.event("customer.subscription.updated", 200, price("price_3"))
+	a.want("/team", "ann", 200)
+	a.want("/pro", "ann", 402)
+	a.event("customer.subscription.updated", 300, price("price_old"))
+	a.want("/team", "ann", 200)
+	a.event("customer.subscription.updated", 400, price("price_1"))
+	a.want("/pro", "ann", 200)
+}
+
 func TestEndBeforeStart(t *testing.T) {
 	a := newApp(t)
 	a.event("customer.subscription.deleted", 200, sub("canceled"))
@@ -226,5 +247,57 @@ func TestWrongConfig(t *testing.T) {
 	}
 	if w := a.do("POST", "/api/pay/checkout", "ann", `{"product":"nope"}`); w.Code != 400 {
 		t.Fatal(w.Code)
+	}
+}
+
+type ownUI struct{}
+
+func (ownUI) Mount(router gin.IRouter, config FrontendConfig) error {
+	router.GET("/mine", func(c *gin.Context) { c.String(200, "own "+config.API) })
+	return nil
+}
+
+func TestUI(t *testing.T) {
+	get := func(ui Frontend, off bool, path string) (int, string) {
+		r := gin.New()
+		db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "ui.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if err := New(Config{Router: r, Auth: headerAuth{}, DB: db, ReturnURL: "https://app.example.com/", Provider: Stripe{Key: "k", WebhookSecret: "w"}, UI: ui, DisableUI: off, Products: map[string]Product{"pro": {Price: "p", Title: "Big plan", PriceText: "$9"}}}).Init(); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		return w.Code, w.Body.String()
+	}
+	if code, page := get(nil, false, "/api/pay/ui"); code != 200 || !strings.Contains(page, "Big plan") || !strings.Contains(page, `data-api="/api/pay"`) {
+		t.Error("default page", code, page)
+	}
+	if _, page := get(ownUI{}, false, "/mine"); page != "own /api/pay" {
+		t.Error("own page", page)
+	}
+	if code, page := get(nil, true, "/api/pay/ui"); strings.Contains(page, "<html") || code != 404 {
+		t.Error("the page is not off", code)
+	}
+}
+
+func TestUIInGroup(t *testing.T) {
+	r := gin.New()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "group.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := New(Config{Router: r.Group("/v1"), Auth: headerAuth{}, DB: db, Prefix: "/x/", ReturnURL: "https://app.example.com/", Provider: Stripe{Key: "k", WebhookSecret: "w"}, Products: map[string]Product{"pro": {Price: "p"}}}).Init(); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"/v1/x/ui": `data-api="/v1/x"`, "/v1/x/ui/page.js": "fetch"} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) || strings.HasSuffix(path, "/ui") && !strings.Contains(w.Body.String(), `src="/v1/x/ui/page.js"`) {
+			t.Error(path, w.Code, w.Body)
+		}
 	}
 }

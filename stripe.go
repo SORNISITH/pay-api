@@ -124,6 +124,11 @@ func (s Stripe) Webhook(header http.Header, body []byte) (Event, error) {
 				Customer      id                `json:"customer"`
 				Payment       id                `json:"payment_intent"`
 				Subscription  id                `json:"subscription"`
+				Items         struct {
+					Data []struct {
+						Price id `json:"price"`
+					} `json:"data"`
+				} `json:"items"`
 			} `json:"object"`
 		} `json:"data"`
 	}
@@ -147,6 +152,9 @@ func (s Stripe) Webhook(header http.Header, body []byte) (Event, error) {
 		}
 	case "customer.subscription.updated", "customer.subscription.deleted":
 		event.Ref, event.UserID = object.ID, object.Metadata["user_id"]
+		if len(object.Items.Data) > 0 {
+			event.Price = string(object.Items.Data[0].Price)
+		}
 		switch object.Status {
 		case "active", "trialing", "past_due": // past_due: Stripe tries the card again
 			event.Status = Active

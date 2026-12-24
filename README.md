@@ -10,7 +10,7 @@ pay := payapi.New(payapi.Config{
 	Provider:  payapi.StripeFromEnv(), // STRIPE_KEY STRIPE_WEBHOOK_SECRET
 	ReturnURL: "https://app.example.com/account",
 	Products: map[string]payapi.Product{
-		"pro":  {Price: "price_123", Subscription: true},
+		"pro":  {Price: "price_123", Subscription: true, Title: "Pro", PriceText: "$9 a month", Features: []string{"20 projects"}},
 		"book": {Price: "price_456"},
 	},
 })
@@ -19,6 +19,14 @@ if err := pay.Init(); err != nil {
 }
 router.GET("/api/report", auth.RequireAuth(), pay.Require("pro"), report) // 402 without payment
 ```
+
+Page with the plans and payments, on `/api/pay/ui` or your own address:
+
+```go
+payapi.Config{ReturnURL: "https://app.example.com/billing", UI: payui.New(payui.Config{Prefix: "/billing", Style: "ticket"})} // rows, table, ticket, poster, receipt
+```
+
+Or your own button:
 
 ```js
 const r = await fetch('/api/pay/checkout', { method: 'POST', body: JSON.stringify({ product: 'pro' }) });
@@ -40,13 +48,16 @@ location.href = (await r.json()).url;
 | `Prefix` | `string` | `"/api/pay"` |
 | `OnChange` | `func(ctx, Payment) error` | none; can run twice, an error runs it again |
 | `Logger` | `*slog.Logger` | `slog.Default()` |
+| `UI` | `payapi.Frontend` | `payui.New(payui.Config{...})` or your own (default: `pay-ui` on `/api/pay/ui`) |
+| `DisableUI` | `bool` | `false`; `true` = no page |
+| `ManySubscriptions` | `bool` | `false`: one subscription for each user; `true`: different ones at the same time |
 
 ## Stripe
 
 - Use a test key (`sk_test_...`) first.
 - Webhook address: `https://app.example.com/api/pay/webhook`.
 - Webhook events: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`.
-- Turn on the customer portal in the Stripe settings.
+- Turn on the customer portal in the Stripe settings. More than one plan: also turn on "switch plans" there and add your plans.
 
 ```bash
 stripe listen --forward-to 127.0.0.1:8080/api/pay/webhook # prints the whsec_ secret for local tests
@@ -73,15 +84,18 @@ payapi.Config{Provider: MyProvider{}}
 - `(m *Module) HasPaid(ctx, userID, product string) (bool, error)`
 - `(m *Module) Payments(ctx, userID string) ([]Payment, error)`
 - `payapi.Provider` interface: `Checkout`, `Portal`, `Webhook`
+- `payapi.Frontend` interface: `Mount(router gin.IRouter, config FrontendConfig) error`
+- `payapi.Product`: `Price`, `Subscription`; for the page: `Title`, `PriceText`, `Features`
 
 ## Endpoints
 
 | Method | Path | Returns |
 | --- | --- | --- |
 | `GET` | `/api/pay/me` | own payments |
-| `POST` | `/api/pay/checkout` `{"product":"pro"}` | `{"url":"..."}`; `409` already subscribed |
-| `POST` | `/api/pay/portal` | `{"url":"..."}` to change the card or cancel |
+| `POST` | `/api/pay/checkout` `{"product":"pro"}` | `{"url":"..."}`; `409` already has a subscription |
+| `POST` | `/api/pay/portal` | `{"url":"..."}` to change the card or plan, or cancel |
 | `POST` | `/api/pay/webhook` | for the provider only, signature checked |
+| `GET` | `/api/pay/ui` | page from `pay-ui` |
 
 ## Payment status
 
@@ -97,4 +111,5 @@ payapi.Config{Provider: MyProvider{}}
 - A refund of a subscription does not cancel it: cancel it in Stripe too.
 - Disputes (chargebacks) are not handled.
 - Two open payment pages can both be paid: cancel the second one in Stripe.
+- Keep the products of old subscriptions in `Products`, or their users can buy a second plan.
 - Deleting a user does not cancel their subscription in Stripe.
