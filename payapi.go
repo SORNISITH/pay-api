@@ -326,7 +326,7 @@ func (m *Module) handleCheckout(c *gin.Context) {
 		m.fail(c, "read payments", err)
 		return
 	}
-	page, err := m.config.Provider.Checkout(ctx, Checkout{UserID: user.ID, Email: user.Email, Name: in.Product, Customer: customer, Product: product, ReturnURL: m.config.ReturnURL, API: m.address()})
+	page, err := m.config.Provider.Checkout(ctx, Checkout{UserID: user.ID, Email: user.ContactEmail(), Name: in.Product, Customer: customer, Product: product, ReturnURL: m.config.ReturnURL, API: m.address()})
 	if err != nil {
 		m.config.Logger.Error("pay-api: checkout", "error", err)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "could not open the payment page"})
