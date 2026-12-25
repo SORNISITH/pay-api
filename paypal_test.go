@@ -84,6 +84,13 @@ func (f *fakePayPal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"id":"CAP1","status":%q,"custom_id":%q,"amount":{"currency_code":"USD","value":%q},"update_time":"2026-12-24T10:00:00Z"}`, f.capture, f.custom, f.amount)
 	case "GET /v1/billing/subscriptions/I-SUB1":
 		fmt.Fprintf(w, `{"id":"I-SUB1","status":%q,"plan_id":%q,"custom_id":%q,"status_update_time":"2026-12-24T10:00:00Z","subscriber":{"payer_id":"PAYER1"}}`, f.sub, f.plan, f.custom)
+	case "POST /v1/billing/subscriptions/I-SUB1/cancel":
+		if f.sub != "ACTIVE" {
+			w.WriteHeader(422)
+			return
+		}
+		f.sub = "CANCELLED"
+		w.WriteHeader(204)
 	default:
 		w.WriteHeader(404)
 		io.WriteString(w, `{"name":"RESOURCE_NOT_FOUND"}`)
@@ -272,5 +279,21 @@ func TestPayPalSandbox(t *testing.T) {
 	link, err := p.Checkout(context.Background(), Checkout{UserID: "ann", Name: "book", Product: Product{Price: "1.00 USD"}, ReturnURL: "https://app.example.com/billing", API: "https://app.example.com/api/pay"})
 	if err != nil || !strings.HasPrefix(link, "https://www.sandbox.paypal.com/") {
 		t.Fatal(link, err)
+	}
+}
+
+func TestPayPalDeleteUserCancels(t *testing.T) {
+	f := newPayPal(t)
+	f.sub, f.plan = "ACTIVE", "P-PRO"
+	if err := f.module.apply(t.Context(), Event{Ref: "I-SUB1", UserID: "ann", Product: "pro", Status: Active, At: 5}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := f.module.DeleteUser(t.Context(), "ann"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.sub != "CANCELLED" {
+		t.Error(f.sub)
 	}
 }

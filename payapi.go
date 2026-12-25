@@ -74,6 +74,11 @@ type Provider interface {
 	Webhook(header http.Header, body []byte) (Event, error)
 }
 
+// Canceler [Interface]: a Provider that ends a subscription now; false when ref is a payment and not a subscription.
+type Canceler interface {
+	Cancel(ctx context.Context, ref string) (bool, error)
+}
+
 // providerPages [Private]: a provider of this module with its own routes.
 type providerPages interface {
 	mount(m *Module, group gin.IRouter) error
@@ -238,6 +243,33 @@ func (m *Module) Require(product string) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusPaymentRequired, gin.H{"error": "payment required", "product": product})
 		}
 	}
+}
+
+// DeleteUser [Public]: cancels the subscriptions of a user, for authapi.Config{OnDelete}; the payments stay for your books.
+func (m *Module) DeleteUser(ctx context.Context, userID string) error {
+	payments, err := m.query(ctx, "WHERE user_id = ? AND status <> 'ended'", userID)
+	if err != nil {
+		return err
+	}
+	for _, p := range payments {
+		canceler, ok := m.config.Provider.(Canceler)
+		if !ok {
+			if m.config.Products[p.Product].Subscription {
+				return fmt.Errorf("pay-api: the provider cannot cancel %q, it needs a Cancel method", p.Product)
+			}
+			continue
+		}
+		cancelled, err := canceler.Cancel(ctx, p.Ref)
+		if err != nil {
+			return fmt.Errorf("pay-api: cancel the subscription: %w", err)
+		}
+		if cancelled {
+			if err := m.apply(ctx, Event{Ref: p.Ref, Status: Ended, At: time.Now().Unix()}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // handleMe [Route]: GET /api/pay/me

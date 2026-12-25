@@ -24,7 +24,10 @@ type Stripe struct {
 	API           string // "https://api.stripe.com" (default)
 }
 
-var _ Provider = Stripe{}
+var _ interface {
+	Provider
+	Canceler
+} = Stripe{}
 
 // StripeFromEnv [Public]: reads STRIPE_KEY and STRIPE_WEBHOOK_SECRET.
 func StripeFromEnv() Stripe {
@@ -70,38 +73,68 @@ func (s Stripe) Portal(ctx context.Context, customer, returnURL string) (string,
 	return s.page(ctx, "/v1/billing_portal/sessions", url.Values{"customer": {customer}, "return_url": {returnURL}})
 }
 
+// Cancel [Public]: ends a subscription now, without money back.
+func (s Stripe) Cancel(ctx context.Context, ref string) (bool, error) {
+	if !strings.HasPrefix(ref, "sub_") {
+		return false, nil
+	}
+	path := "/v1/subscriptions/" + url.PathEscape(ref)
+	// Stripe refuses to cancel twice, so it looks first.
+	now, err := s.call(ctx, http.MethodGet, path, nil)
+	if err == nil && now.Status != "canceled" {
+		now, err = s.call(ctx, http.MethodDelete, path, nil)
+	}
+	if err == nil && now.Status != "canceled" {
+		err = fmt.Errorf("stripe: the subscription is still %q", now.Status)
+	}
+	return err == nil, err
+}
+
 // page [Private]: calls Stripe and returns the address of the new page.
 func (s Stripe) page(ctx context.Context, path string, form url.Values) (string, error) {
+	out, err := s.call(ctx, http.MethodPost, path, form)
+	if err == nil && out.URL == "" {
+		err = errors.New("stripe: no page in the answer")
+	}
+	return out.URL, err
+}
+
+// stripeAnswer [Private]: the used fields of an answer.
+type stripeAnswer struct {
+	URL    string `json:"url"`
+	Status string `json:"status"`
+	Error  struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// call [Private]: calls the API of Stripe.
+func (s Stripe) call(ctx context.Context, method, path string, form url.Values) (stripeAnswer, error) {
+	var out stripeAnswer
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	api := s.API
 	if api == "" {
 		api = "https://api.stripe.com"
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, api+path, strings.NewReader(form.Encode()))
+	request, err := http.NewRequestWithContext(ctx, method, api+path, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", err
+		return out, err
 	}
 	request.Header.Set("Authorization", "Bearer "+s.Key)
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
-		return "", err
+		return out, err
 	}
 	defer response.Body.Close()
-	var out struct {
-		URL   string `json:"url"`
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&out); err != nil {
-		return "", fmt.Errorf("stripe %d: %w", response.StatusCode, err)
+		return out, fmt.Errorf("stripe %d: %w", response.StatusCode, err)
 	}
-	if response.StatusCode != http.StatusOK || out.URL == "" {
-		return "", fmt.Errorf("stripe %d: %s", response.StatusCode, out.Error.Message)
+	if response.StatusCode != http.StatusOK {
+		return out, fmt.Errorf("stripe %d: %s", response.StatusCode, out.Error.Message)
 	}
-	return out.URL, nil
+	return out, nil
 }
 
 // Webhook [Public]: checks the signature and reads the event.
@@ -166,6 +199,16 @@ func (s Stripe) Webhook(header http.Header, body []byte) (Event, error) {
 	case "charge.refunded":
 		event.Ref, event.UserID = string(object.Payment), ""
 		if object.Refunded { // false: only a part was paid back
+			event.Status = Ended
+		}
+	case "charge.dispute.created", "charge.dispute.closed":
+		event.Ref = string(object.Payment)
+		switch object.Status {
+		case "needs_response", "under_review": // the bank took the money back until it decides
+			event.Status = Paused
+		case "won":
+			event.Status = Active
+		case "lost":
 			event.Status = Ended
 		}
 	}

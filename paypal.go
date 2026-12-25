@@ -254,6 +254,23 @@ func (p PayPal) subscription(ctx context.Context, id string) (Event, error) {
 	return event, nil
 }
 
+// Cancel [Public]: ends a subscription now, without money back.
+func (p PayPal) Cancel(ctx context.Context, ref string) (bool, error) {
+	if !strings.HasPrefix(ref, "I-") {
+		return false, nil
+	}
+	now, err := p.subscription(ctx, ref)
+	if err != nil || now.Status == Ended {
+		return err == nil, err // PayPal refuses to cancel twice
+	}
+	client, err := p.login(ctx)
+	if err != nil {
+		return false, err
+	}
+	err = client.call(ctx, http.MethodPost, "/v1/billing/subscriptions/", ref+"/cancel", map[string]string{"reason": "The account is deleted"}, nil)
+	return err == nil, err
+}
+
 // price [Private]: returns the amount as "9.90 USD".
 func (a payPalAmount) price() string { return a.Value + " " + a.Currency }
 
@@ -314,7 +331,7 @@ func (p PayPal) login(ctx context.Context) (payPalClient, error) {
 
 // call [Private]: sends one API request; id is the last part of the path.
 func (c payPalClient) call(ctx context.Context, method, path, id string, body, out any) error {
-	if name, _, _ := strings.Cut(id, "/capture"); strings.HasSuffix(path, "/") && !payPalID.MatchString(name) {
+	if name := strings.TrimSuffix(strings.TrimSuffix(id, "/capture"), "/cancel"); strings.HasSuffix(path, "/") && !payPalID.MatchString(name) {
 		return fmt.Errorf("paypal: wrong ID %q", id)
 	}
 	var source []byte

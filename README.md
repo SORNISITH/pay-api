@@ -56,7 +56,7 @@ location.href = (await r.json()).url;
 
 - Use a test key (`sk_test_...`) first.
 - Webhook address: `https://app.example.com/api/pay/webhook`.
-- Webhook events: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`.
+- Webhook events: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `customer.subscription.updated`, `customer.subscription.deleted`, `charge.refunded`, `charge.dispute.created`, `charge.dispute.closed`.
 - Turn on the customer portal in the Stripe settings. More than one plan: also turn on "switch plans" there and add your plans.
 
 ```bash
@@ -133,6 +133,8 @@ payapi.Config{Provider: MyProvider{}}
 - `(m *Module) Require(product string) gin.HandlerFunc`
 - `(m *Module) HasPaid(ctx, userID, product string) (bool, error)`
 - `(m *Module) Payments(ctx, userID string) ([]Payment, error)`
+- `(m *Module) DeleteUser(ctx, userID string) error`: stops the subscriptions of a user, for `authapi.Config{OnDelete}`
+- `payapi.Canceler` interface: `Cancel(ctx, ref string) (bool, error)`, optional for a `Provider`; Stripe and PayPal have it
 - `payapi.Provider` interface: `Checkout`, `Portal`, `Webhook`
 - `payapi.Frontend` interface: `Mount(router gin.IRouter, config FrontendConfig) error`
 - `payapi.Product`: `Price`, `Subscription`; for the page: `Title`, `PriceText`, `Features`
@@ -161,7 +163,7 @@ payapi.Config{Provider: MyProvider{}}
 
 - A payment counts when the webhook arrives, a few seconds after the customer paid.
 - A refund of a subscription does not cancel it: cancel it in Stripe too.
-- Disputes (chargebacks) are not handled.
+- Disputes (the customer asks the bank for the money back): only with Stripe and only for one-time payments; paused until the bank decides.
 - Two open payment pages can both be paid: cancel the second one in Stripe.
 - Keep the products of old subscriptions in `Products`, or their users can buy a second plan.
-- Deleting a user does not cancel their subscription in Stripe.
+- Deleting a user stops the subscription only when `authapi.Config{OnDelete}` calls `DeleteUser`. PayWay has no subscriptions here.

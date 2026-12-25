@@ -37,6 +37,7 @@ func (a headerAuth) RequireAuth() gin.HandlerFunc {
 }
 
 type app struct {
+	db       *sql.DB
 	t        *testing.T
 	router   *gin.Engine
 	sent     url.Values
@@ -61,6 +62,7 @@ func newApp(t *testing.T) *app {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	a.db = db
 	m := New(Config{
 		Router: a.router, Auth: headerAuth{}, DB: db, ReturnURL: "https://app.example.com/account",
 		Provider: Stripe{Key: "sk_test_x", WebhookSecret: "whsec_x", API: stripe.URL},
@@ -198,6 +200,57 @@ func TestSlowPaymentAndRefund(t *testing.T) {
 		if code := a.event(other, 500, `{"id":"x","payment_intent":"pi_other","refunded":true}`); code != 200 {
 			t.Fatalf("%s = %d", other, code)
 		}
+	}
+}
+
+func TestDeleteUserCancels(t *testing.T) {
+	a := newApp(t)
+	var calls []string
+	status := "active"
+	stripe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		if r.Method == "DELETE" {
+			status = "canceled"
+		}
+		fmt.Fprintf(w, `{"id":"sub_9","status":%q}`, status)
+	}))
+	defer stripe.Close()
+	m := New(Config{Router: gin.New(), Auth: headerAuth{}, DB: a.db, ReturnURL: "https://app.example.com/", DisableUI: true, Provider: Stripe{Key: "x", WebhookSecret: "x", API: stripe.URL}})
+	if err := m.Init(); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []Event{{Ref: "sub_9", UserID: "ann", Product: "pro", Status: Paused, At: 5}, {Ref: "pi_9", UserID: "ann", Product: "book", Status: Active, At: 5}, {Ref: "sub_8", UserID: "bob", Product: "pro", Status: Active, At: 5}} {
+		if err := m.apply(t.Context(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := m.DeleteUser(t.Context(), "ann"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(calls, ", "); got != "GET /v1/subscriptions/sub_9, DELETE /v1/subscriptions/sub_9" {
+		t.Error(got)
+	}
+	a.want("/pro", "ann", 402)
+	a.want("/book", "ann", 200)
+	a.want("/pro", "bob", 200)
+	stripe.Close()
+	if m.DeleteUser(t.Context(), "bob") == nil {
+		t.Error("no error when Stripe is away: the user would pay for ever")
+	}
+}
+
+func TestDispute(t *testing.T) {
+	for end, code := range map[string]int{"won": 200, "lost": 402} {
+		a := newApp(t)
+		a.event("checkout.session.async_payment_succeeded", 200, strings.Replace(bookSlow, "unpaid", "paid", 1))
+		a.event("charge.dispute.created", 300, `{"id":"dp_1","payment_intent":"pi_1","status":"warning_needs_response"}`)
+		a.want("/book", "ann", 200) // only a question, the money is still here
+		a.event("charge.dispute.created", 400, `{"id":"dp_1","payment_intent":"pi_1","status":"needs_response"}`)
+		a.want("/book", "ann", 402)
+		a.event("charge.dispute.closed", 500, `{"id":"dp_1","payment_intent":"pi_1","status":"`+end+`"}`)
+		a.want("/book", "ann", code)
 	}
 }
 

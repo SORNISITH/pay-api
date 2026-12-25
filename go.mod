@@ -3,7 +3,7 @@ module github.com/SORNISITH/pay-api
 go 1.27.5
 
 require (
-	github.com/SORNISITH/auth-api v0.3.1
+	github.com/SORNISITH/auth-api v0.4.1
 	github.com/SORNISITH/pay-ui v0.3.1
 	github.com/gin-gonic/gin v1.12.0
 	modernc.org/sqlite v1.64.0
@@ -11,7 +11,7 @@ require (
 
 require (
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
-	github.com/SORNISITH/auth-ui v0.3.1 // indirect
+	github.com/SORNISITH/auth-ui v0.4.1 // indirect
 	github.com/a-h/templ v0.3.1100 // indirect
 	github.com/bytedance/gopkg v0.1.3 // indirect
 	github.com/bytedance/sonic v1.15.0 // indirect
