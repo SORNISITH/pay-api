@@ -5,6 +5,9 @@ STRIPE_WEBHOOK_SECRET=
 PAYWAY_MERCHANT_ID=
 PAYWAY_API_KEY=
 PAYWAY_SANDBOX=true
+# Only to split payments: RSA public key from ABA on one line, and your own ABA account
+PAYWAY_PUBLIC_KEY=
+PAYWAY_ACCOUNT=
 
 # PayPal instead of Stripe. Test keys: https://developer.paypal.com/dashboard/applications/sandbox
 PAYPAL_CLIENT_ID=

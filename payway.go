@@ -30,6 +30,8 @@ type PayWay struct {
 	Key        string // API key from ABA
 	Sandbox    bool   // true -> test server, no real money
 	API        string // "https://checkout.payway.com.kh" (default)
+	PublicKey  string // RSA public key from ABA, only for Checkout.Shares
+	Account    string // "000133879", your own ABA account: gets the rest of a payment with Shares
 }
 
 var _ Provider = PayWay{}
@@ -45,14 +47,17 @@ var payWayFields = strings.Fields(`req_time merchant_id tran_id amount items shi
 type payWayOrder struct {
 	UserID, Product, Price string
 	At                     int64
+	Split                  bool `json:",omitempty"`
 }
 
-// PayWayFromEnv [Public]: reads PAYWAY_MERCHANT_ID, PAYWAY_API_KEY and PAYWAY_SANDBOX.
+// PayWayFromEnv [Public]: reads PAYWAY_MERCHANT_ID, PAYWAY_API_KEY, PAYWAY_SANDBOX, PAYWAY_PUBLIC_KEY and PAYWAY_ACCOUNT.
 func PayWayFromEnv() PayWay {
 	return PayWay{
 		MerchantID: strings.TrimSpace(os.Getenv("PAYWAY_MERCHANT_ID")),
 		Key:        strings.TrimSpace(os.Getenv("PAYWAY_API_KEY")),
 		Sandbox:    strings.TrimSpace(os.Getenv("PAYWAY_SANDBOX")) == "true",
+		PublicKey:  strings.TrimSpace(os.Getenv("PAYWAY_PUBLIC_KEY")),
+		Account:    strings.TrimSpace(os.Getenv("PAYWAY_ACCOUNT")),
 	}
 }
 
@@ -61,14 +66,28 @@ func (p PayWay) Check() error {
 	if p.MerchantID == "" || p.Key == "" {
 		return errors.New("pay-api: PayWay needs MerchantID and Key")
 	}
-	return nil
+	if (p.PublicKey == "") != (p.Account == "") {
+		return errors.New("pay-api: PayWay needs PublicKey and Account together")
+	}
+	if p.PublicKey == "" {
+		return nil
+	}
+	_, err := p.publicKey()
+	return err
 }
+
+// Splits [Public]: reports whether Checkout.Shares can be used.
+func (p PayWay) Splits() bool { return p.PublicKey != "" && p.Account != "" }
 
 // Checkout [Public]: returns the address of a page that opens PayWay.
 func (p PayWay) Checkout(_ context.Context, checkout Checkout) (string, error) {
 	amount, currency, _ := strings.Cut(checkout.Product.Price, " ")
 	now, tran := time.Now(), rand.Text()[:20]
-	order, err := p.seal(tran, payWayOrder{UserID: checkout.UserID, Product: checkout.Name, Price: checkout.Product.Price, At: now.Unix()})
+	order, err := p.seal(tran, payWayOrder{UserID: checkout.UserID, Product: checkout.Name, Price: checkout.Product.Price, At: now.Unix(), Split: len(checkout.Shares) > 0})
+	if err != nil {
+		return "", err
+	}
+	payout, err := p.payout(checkout.Product.Price, checkout.Shares)
 	if err != nil {
 		return "", err
 	}
@@ -84,6 +103,9 @@ func (p PayWay) Checkout(_ context.Context, checkout Checkout) (string, error) {
 		"return_params":        {order},
 		"lifetime":             {"60"}, // minutes
 		"skip_success_page":    {"1"},
+	}
+	if payout != "" {
+		form.Set("payout", payout)
 	}
 	form.Set("hash", p.formHash(form))
 	return checkout.API + "/payway?" + form.Encode(), nil
@@ -313,6 +335,11 @@ func (p PayWay) handleForm(c *gin.Context) {
 
 // handleReturn [Route]: GET /api/pay/payway/return
 func (p PayWay) handleReturn(c *gin.Context, m *Module) {
+	// A buyer can move the shares into return_params, then only the webhook sees a wrong signature.
+	if order, err := p.open(c.Query("tran_id"), c.Query("order")); err == nil && order.Split {
+		m.finishReturn(c, Event{}, nil)
+		return
+	}
 	event, err := p.confirm(c.Request.Context(), c.Query("tran_id"), c.Query("order"))
 	m.finishReturn(c, event, err)
 }

@@ -56,6 +56,9 @@ func (p PayPal) Check() error {
 
 // Checkout [Public]: creates an order or a subscription and returns its PayPal page.
 func (p PayPal) Checkout(ctx context.Context, checkout Checkout) (string, error) {
+	if len(checkout.Shares) > 0 {
+		return "", errShares
+	}
 	custom := p.seal(checkout.UserID, checkout.Name, checkout.Product.Price)
 	if len(custom) > 127 {
 		return "", errors.New("paypal: user ID and product name are too long")

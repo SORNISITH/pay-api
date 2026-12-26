@@ -98,6 +98,20 @@ payapi.Config{
 }
 ```
 
+Split a payment, the seller gets a part and you keep the rest:
+
+```go
+payway := payapi.PayWayFromEnv() // also PAYWAY_PUBLIC_KEY (from ABA) and PAYWAY_ACCOUNT (your ABA account, gets the rest)
+name, err := payway.AddPayee(ctx, "000133879") // once for each seller; payapi.ErrPayee: ABA does not take this account
+url, err := payway.Checkout(ctx, payapi.Checkout{
+	UserID: user.ID, Name: "order:1", Product: payapi.Product{Price: "100.00 USD"},
+	Shares: []payapi.Share{{Account: "000133879", Price: "97.00 USD"}},
+	ReturnURL: "https://app.example.com/orders", API: "https://app.example.com/api/pay",
+})
+```
+
+- ABA must turn on "Split & Payout" for you. Add your own account with `AddPayee` too.
+- A split payment counts only when PayWay calls the webhook, coming back to the page is not enough.
 - Test keys: https://sandbox.payway.com.kh/register-sandbox/
 - One-time payments only: `Subscription: true` is refused by `Init`.
 - PayWay must allow the domain of `ReturnURL`. The API must be on the same domain.
@@ -127,7 +141,7 @@ payapi.Config{Provider: MyProvider{}}
 
 - `payapi.New(config Config) *Module`
 - `payapi.StripeFromEnv() Stripe`
-- `payapi.PayWayFromEnv() PayWay`
+- `payapi.PayWayFromEnv() PayWay`, `(p PayWay) Splits() bool`, `AddPayee(ctx, account) (name string, err error)`, `payapi.ErrPayee`
 - `payapi.PayPalFromEnv() PayPal`
 - `(m *Module) Init() error`
 - `(m *Module) Require(product string) gin.HandlerFunc`

@@ -53,8 +53,18 @@ type Checkout struct {
 	Customer            string // ID from an earlier payment, or ""
 	Product             Product
 	ReturnURL           string
-	API                 string // "https://app.example.com/api/pay", on the host of ReturnURL
+	API                 string  // "https://app.example.com/api/pay", on the host of ReturnURL
+	Shares              []Share // parts for other people, the rest is yours; only PayWay
 }
+
+// Share [Public]: a part of a payment that goes to somebody else.
+type Share struct {
+	Account string // ABA account or merchant ID, added with PayWay.AddPayee
+	Price   string // "97.00 USD", the currency of the payment
+}
+
+// errShares [Private]: the whole payment would go to you and nothing to the others.
+var errShares = errors.New("pay-api: only PayWay can split a payment")
 
 // Event [Public]: news about a payment from the provider.
 type Event struct {

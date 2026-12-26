@@ -44,6 +44,9 @@ func (s Stripe) Check() error {
 
 // Checkout [Public]: creates a payment page.
 func (s Stripe) Checkout(ctx context.Context, checkout Checkout) (string, error) {
+	if len(checkout.Shares) > 0 {
+		return "", errShares
+	}
 	form := url.Values{
 		"mode":                    {"payment"},
 		"line_items[0][price]":    {checkout.Product.Price},
