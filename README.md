@@ -178,6 +178,6 @@ payapi.Config{Provider: MyProvider{}}
 - A payment counts when the webhook arrives, a few seconds after the customer paid.
 - A refund of a subscription does not cancel it: cancel it in Stripe too.
 - Disputes (the customer asks the bank for the money back): only with Stripe and only for one-time payments; paused until the bank decides.
-- Two open payment pages can both be paid: cancel the second one in Stripe.
+- Two open payment pages can both be paid: the second subscription is cancelled and the log has an error, pay its money back by hand.
 - Keep the products of old subscriptions in `Products`, or their users can buy a second plan.
 - Deleting a user stops the subscription only when `authapi.Config{OnDelete}` calls `DeleteUser`. PayWay has no subscriptions here.

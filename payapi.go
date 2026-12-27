@@ -325,7 +325,7 @@ func (m *Module) handleCheckout(c *gin.Context) {
 			return
 		}
 		for _, p := range payments {
-			if p.Product == in.Product || !m.config.ManySubscriptions && m.config.Products[p.Product].Subscription {
+			if m.conflict(p, in.Product) {
 				c.JSON(http.StatusConflict, gin.H{"error": "you already have a subscription, use the portal to change it"})
 				return
 			}
@@ -436,8 +436,15 @@ func (m *Module) apply(ctx context.Context, event Event) error {
 		if event.UserID == "" || event.Product == "" {
 			return nil // not sold by this module
 		}
+		second, err := m.cancelSecond(ctx, payment)
+		if err != nil {
+			return err
+		}
+		if second {
+			payment.Status = Ended
+		}
 		if _, err := m.exec(ctx, "INSERT INTO {t} (ref, user_id, product, customer, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-			payment.Ref, payment.UserID, payment.Product, payment.Customer, string(payment.Status), event.At); err != nil {
+			payment.Ref, payment.UserID, payment.Product, payment.Customer, string(payment.Status), event.At); err != nil || second {
 			return err
 		}
 		return m.changed(ctx, payment)
@@ -463,6 +470,37 @@ func (m *Module) apply(ctx context.Context, event Event) error {
 		}
 	}
 	return m.changed(ctx, payment)
+}
+
+// cancelSecond [Private]: cancels a new subscription when the user has one already, from two open payment pages.
+// shortcut: two webhooks in the same moment can both pass, lock the user if it happens.
+func (m *Module) cancelSecond(ctx context.Context, payment Payment) (bool, error) {
+	if payment.Status == Ended || !m.config.Products[payment.Product].Subscription {
+		return false, nil
+	}
+	others, err := m.query(ctx, "WHERE user_id = ? AND ref <> ? AND status <> 'ended'", payment.UserID, payment.Ref)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range others {
+		if !m.conflict(p, payment.Product) {
+			continue
+		}
+		cancelled := false
+		if canceler, ok := m.config.Provider.(Canceler); ok {
+			if cancelled, err = canceler.Cancel(ctx, payment.Ref); err != nil {
+				return false, fmt.Errorf("pay-api: cancel the second subscription: %w", err)
+			}
+		}
+		m.config.Logger.Error("pay-api: subscription paid twice, pay one back", "user", payment.UserID, "ref", payment.Ref, "first", p.Ref, "cancelled", cancelled)
+		return cancelled, nil
+	}
+	return false, nil
+}
+
+// conflict [Private]: tells if a payment that is not ended forbids a new subscription of the product.
+func (m *Module) conflict(p Payment, product string) bool {
+	return p.Product == product || !m.config.ManySubscriptions && m.config.Products[p.Product].Subscription
 }
 
 // productOf [Private]: returns the subscription with this price, or the current one when no other matches.

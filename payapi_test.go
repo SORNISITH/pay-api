@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -201,6 +202,74 @@ func TestSlowPaymentAndRefund(t *testing.T) {
 			t.Fatalf("%s = %d", other, code)
 		}
 	}
+}
+
+func TestSecondSubscriptionIsCancelled(t *testing.T) {
+	a := newApp(t)
+	var calls []string
+	down, status := true, map[string]string{}
+	stripe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down {
+			w.WriteHeader(500)
+			return
+		}
+		if calls = append(calls, r.Method+" "+r.URL.Path); r.Method == "DELETE" {
+			status[r.URL.Path] = "canceled"
+		}
+		fmt.Fprintf(w, `{"status":%q}`, status[r.URL.Path])
+	}))
+	defer stripe.Close()
+	changed := 0
+	products := map[string]Product{"pro": {Price: "price_1", Subscription: true}, "team": {Price: "price_3", Subscription: true}, "book": {Price: "price_2"}}
+	open := func(many bool) *Module {
+		m := New(Config{Router: gin.New(), Auth: headerAuth{}, DB: a.db, ReturnURL: "https://app.example.com/", DisableUI: true, Products: products, ManySubscriptions: many,
+			Provider: Stripe{Key: "x", WebhookSecret: "x", API: stripe.URL}, OnChange: func(context.Context, Payment) error { changed++; return nil }})
+		if err := m.Init(); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := open(false)
+	apply := func(m *Module, ref, user, product string) error {
+		return m.apply(t.Context(), Event{Ref: ref, UserID: user, Product: product, Status: Active, At: 5})
+	}
+	want := func(user, list string) {
+		t.Helper()
+		all, err := m.Payments(t.Context(), user)
+		var got []string
+		for _, p := range all {
+			got = append(got, p.Ref+" "+string(p.Status))
+		}
+		slices.Sort(got)
+		if text := strings.Join(got, ", "); err != nil || text != list {
+			t.Errorf("%s has %q, want %q, %v", user, text, list, err)
+		}
+	}
+	if err := errors.Join(apply(m, "sub_1", "ann", "pro"), apply(m, "pi_1", "ann", "book"), apply(m, "pi_2", "ann", "book")); err != nil {
+		t.Fatal(err)
+	}
+	if apply(m, "sub_2", "ann", "pro") == nil {
+		t.Error("Stripe is away: the webhook must come again")
+	}
+	want("ann", "pi_1 active, pi_2 active, sub_1 active")
+	down = false
+	for range 2 {
+		if err := errors.Join(apply(m, "sub_2", "ann", "pro"), apply(m, "sub_3", "ann", "team"), apply(m, "sub_1", "ann", "pro")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want("ann", "pi_1 active, pi_2 active, sub_1 active, sub_2 ended, sub_3 ended")
+	if got := strings.Join(calls, ", "); got != "GET /v1/subscriptions/sub_2, DELETE /v1/subscriptions/sub_2, GET /v1/subscriptions/sub_3, DELETE /v1/subscriptions/sub_3" {
+		t.Error(got)
+	}
+	if changed != 5 { // sub_1 three times, two books
+		t.Error("OnChange ran ", changed, " times")
+	}
+	m = open(true)
+	if err := errors.Join(apply(m, "sub_4", "bob", "pro"), apply(m, "sub_5", "bob", "team"), apply(m, "sub_6", "bob", "team")); err != nil {
+		t.Fatal(err)
+	}
+	want("bob", "sub_4 active, sub_5 active, sub_6 ended")
 }
 
 func TestDeleteUserCancels(t *testing.T) {
