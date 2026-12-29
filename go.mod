@@ -60,9 +60,3 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
-
-replace github.com/SORNISITH/auth-api => ../auth-api
-
-replace github.com/SORNISITH/auth-ui => ../auth-ui
-
-replace github.com/SORNISITH/pay-ui => ../pay-ui
