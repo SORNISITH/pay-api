@@ -1,5 +1,7 @@
 # pay-api: Payments for a Gin app
 
+**[Example](https://sornisith.github.io/example/pay-api)**
+
 Sells products and subscriptions with a Stripe or PayPal payment page, or products with ABA PayWay (KHQR, cards, Google Pay). It saves who paid, and protects routes that need a payment. You can plug in another payment company.
 
 ## Configuration
