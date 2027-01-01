@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -270,6 +271,45 @@ func TestSecondSubscriptionIsCancelled(t *testing.T) {
 		t.Fatal(err)
 	}
 	want("bob", "sub_4 active, sub_5 active, sub_6 ended")
+}
+
+func TestTwoSubscriptionsAtOnce(t *testing.T) {
+	a := newApp(t)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"status":"canceled"}`) }))
+	defer provider.Close()
+	m := New(Config{Router: gin.New(), Auth: headerAuth{}, DB: a.db, ReturnURL: "https://app.example.com/", DisableUI: true,
+		Products: map[string]Product{"pro": {Price: "price_1", Subscription: true}}, Provider: Stripe{Key: "x", WebhookSecret: "x", API: provider.URL}})
+	if err := m.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec("PRAGMA journal_mode = WAL"); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 20 {
+		user, start := fmt.Sprint("user", round), make(chan struct{})
+		var all sync.WaitGroup
+		for n := range 4 {
+			all.Go(func() {
+				<-start
+				event := Event{Ref: fmt.Sprintf("sub_%d_%d", round, n), UserID: user, Product: "pro", Status: Active, At: 5}
+				for try := 0; m.apply(t.Context(), event) != nil && try < 500; try++ { // the provider sends it again
+					time.Sleep(time.Millisecond)
+				}
+			})
+		}
+		close(start)
+		all.Wait()
+		payments, err := m.Payments(t.Context(), user)
+		active := 0
+		for _, p := range payments {
+			if p.Status == Active {
+				active++
+			}
+		}
+		if err != nil || len(payments) != 4 || active != 1 {
+			t.Fatalf("%s: %d payments, %d active, want 4 and 1, %v", user, len(payments), active, err)
+		}
+	}
 }
 
 func TestDeleteUserCancels(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	authapi "github.com/SORNISITH/auth-api"
+	dbtable "github.com/SORNISITH/db-table"
 	payui "github.com/SORNISITH/pay-ui"
 	"github.com/gin-gonic/gin"
 )
@@ -436,16 +437,21 @@ func (m *Module) apply(ctx context.Context, event Event) error {
 		if event.UserID == "" || event.Product == "" {
 			return nil // not sold by this module
 		}
-		second, err := m.cancelSecond(ctx, payment)
+		first, err := m.insertFirst(ctx, payment)
 		if err != nil {
 			return err
 		}
-		if second {
-			payment.Status = Ended
-		}
-		if _, err := m.exec(ctx, "INSERT INTO {t} (ref, user_id, product, customer, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-			payment.Ref, payment.UserID, payment.Product, payment.Customer, string(payment.Status), event.At); err != nil || second {
-			return err
+		if first != "" {
+			cancelled, err := m.cancelSecond(ctx, payment, first)
+			if err != nil {
+				return err
+			}
+			if cancelled {
+				payment.Status = Ended
+			}
+			if err := m.insert(ctx, m.config.DB, payment); err != nil || cancelled {
+				return err
+			}
 		}
 		return m.changed(ctx, payment)
 	}
@@ -472,30 +478,44 @@ func (m *Module) apply(ctx context.Context, event Event) error {
 	return m.changed(ctx, payment)
 }
 
-// cancelSecond [Private]: cancels a new subscription when the user has one already, from two open payment pages.
-// shortcut: two webhooks in the same moment can both pass, lock the user if it happens.
-func (m *Module) cancelSecond(ctx context.Context, payment Payment) (bool, error) {
+// insertFirst [Private]: saves a new payment; when the user has a subscription already it saves nothing and returns the ref of that one.
+func (m *Module) insertFirst(ctx context.Context, payment Payment) (first string, err error) {
 	if payment.Status == Ended || !m.config.Products[payment.Product].Subscription {
-		return false, nil
+		return "", m.insert(ctx, m.config.DB, payment)
 	}
-	others, err := m.query(ctx, "WHERE user_id = ? AND ref <> ? AND status <> 'ended'", payment.UserID, payment.Ref)
-	if err != nil {
-		return false, err
-	}
-	for _, p := range others {
-		if !m.conflict(p, payment.Product) {
-			continue
+	// One at a time for each user: two webhooks can come in the same moment.
+	err = dbtable.Locked(ctx, m.config.DB, m.config.Dialect, m.config.Table+" "+payment.UserID, func(tx dbtable.Conn) error {
+		others, err := m.queryIn(ctx, tx, "WHERE user_id = ? AND ref <> ? AND status <> 'ended'", payment.UserID, payment.Ref)
+		if err != nil {
+			return err
 		}
-		cancelled := false
-		if canceler, ok := m.config.Provider.(Canceler); ok {
-			if cancelled, err = canceler.Cancel(ctx, payment.Ref); err != nil {
-				return false, fmt.Errorf("pay-api: cancel the second subscription: %w", err)
+		for _, p := range others {
+			if m.conflict(p, payment.Product) {
+				first = p.Ref
+				return nil
 			}
 		}
-		m.config.Logger.Error("pay-api: subscription paid twice, pay one back", "user", payment.UserID, "ref", payment.Ref, "first", p.Ref, "cancelled", cancelled)
-		return cancelled, nil
+		return m.insert(ctx, tx, payment)
+	})
+	return first, err
+}
+
+// insert [Private]: saves a new payment.
+func (m *Module) insert(ctx context.Context, db dbtable.Conn, p Payment) error {
+	_, err := db.ExecContext(ctx, m.sql("INSERT INTO {t} (ref, user_id, product, customer, status, updated_at) VALUES (?, ?, ?, ?, ?, ?)"),
+		p.Ref, p.UserID, p.Product, p.Customer, string(p.Status), p.UpdatedAt.Unix())
+	return err
+}
+
+// cancelSecond [Private]: cancels a new subscription when the user has one already, from two open payment pages.
+func (m *Module) cancelSecond(ctx context.Context, payment Payment, first string) (cancelled bool, err error) {
+	if canceler, ok := m.config.Provider.(Canceler); ok {
+		if cancelled, err = canceler.Cancel(ctx, payment.Ref); err != nil {
+			return false, fmt.Errorf("pay-api: cancel the second subscription: %w", err)
+		}
 	}
-	return false, nil
+	m.config.Logger.Error("pay-api: subscription paid twice, pay one back", "user", payment.UserID, "ref", payment.Ref, "first", first, "cancelled", cancelled)
+	return cancelled, nil
 }
 
 // conflict [Private]: tells if a payment that is not ended forbids a new subscription of the product.
@@ -532,7 +552,12 @@ func (m *Module) fail(c *gin.Context, action string, err error) {
 
 // query [Private]: reads payments.
 func (m *Module) query(ctx context.Context, where string, args ...any) ([]Payment, error) {
-	rows, err := m.config.DB.QueryContext(ctx, m.sql("SELECT ref, user_id, product, customer, status, updated_at FROM {t} "+where), args...)
+	return m.queryIn(ctx, m.config.DB, where, args...)
+}
+
+// queryIn [Private]: reads payments in a transaction.
+func (m *Module) queryIn(ctx context.Context, db dbtable.Conn, where string, args ...any) ([]Payment, error) {
+	rows, err := db.QueryContext(ctx, m.sql("SELECT ref, user_id, product, customer, status, updated_at FROM {t} "+where), args...)
 	if err != nil {
 		return nil, err
 	}
